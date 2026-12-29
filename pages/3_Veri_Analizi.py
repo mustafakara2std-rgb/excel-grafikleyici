@@ -20,6 +20,42 @@ st.caption("Değişkenlerin birlikte nasıl hareket ettiğini, belirli koşullar
 def numeric_series(series):
     return pd.to_numeric(series, errors="coerce")
 
+
+def time_to_seconds(series):
+    """Convert numeric seconds, ISO-8601 durations, HH:MM:SS or datetimes to seconds."""
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce")
+
+    # Excel/Pandas datetime column: elapsed seconds from the first valid timestamp.
+    if pd.api.types.is_datetime64_any_dtype(series):
+        dt = pd.to_datetime(series, errors="coerce")
+        return (dt - dt.dropna().iloc[0]).dt.total_seconds() if dt.notna().any() else pd.Series(np.nan, index=series.index)
+
+    text = series.astype("string").str.strip()
+    # First try duration formats, including P0DT0H0M6.25S and HH:MM:SS.
+    td = pd.to_timedelta(text, errors="coerce")
+    if td.notna().sum() > 0:
+        return pd.Series(td.dt.total_seconds(), index=series.index)
+
+    # Fallback: timestamp strings; return elapsed seconds from first valid value.
+    dt = pd.to_datetime(text, errors="coerce")
+    if dt.notna().any():
+        return (dt - dt.dropna().iloc[0]).dt.total_seconds()
+
+    return pd.Series(np.nan, index=series.index)
+
+
+def format_duration(seconds):
+    if pd.isna(seconds):
+        return "—"
+    seconds = max(0, float(seconds))
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = seconds % 60
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:05.2f}"
+    return f"{minutes:02d}:{secs:05.2f}"
+
 def apply_condition(series, operator, value):
     s = numeric_series(series)
     if operator == ">":
@@ -74,7 +110,8 @@ if len(numeric_cols) < 2:
 
 mode = st.radio(
     "İnceleme türü",
-    ["Değişkenleri karşılaştır", "Koşula bağlı davranışı incele", "Değişim / ani hareket analizi"],
+    ["Değişkenleri karşılaştır", "Koşula bağlı davranışı incele",
+     "Değişim / ani hareket analizi", "Program Step süreleri"],
     horizontal=True,
 )
 
@@ -216,7 +253,7 @@ elif mode == "Koşula bağlı davranışı incele":
                                data=result.to_csv(index=False).encode("utf-8-sig"),
                                file_name="kosula_uyan_veriler.csv", mime="text/csv")
 
-else:
+elif mode == "Değişim / ani hareket analizi":
     st.subheader("Bir değişken ne zaman ve ne kadar değişiyor?")
     target = st.selectbox("İncelenecek değişken", numeric_cols)
     threshold_enabled = st.checkbox("Ani değişim eşiği belirle")
@@ -257,6 +294,138 @@ else:
     st.download_button("Değişim tablosunu CSV indir",
                        data=result.to_csv(index=False).encode("utf-8-sig"),
                        file_name="degisim_analizi.csv", mime="text/csv")
+
+
+else:
+    st.subheader("Program Step değerleri hangi zaman aralıklarında görüldü?")
+    st.write("Her Program Step değerinin başladığı ve bittiği zaman aralıklarını, her ziyarette ne kadar sürdüğünü ve toplamda kaç saniye sürdüğünü hesaplar.")
+
+    left, right = st.columns(2)
+    with left:
+        time_col = st.selectbox("Zaman / süre sütunu", cols, key="step_time_col")
+    with right:
+        step_col = st.selectbox("Program Step sütunu", [c for c in cols if c != time_col], key="step_value_col")
+
+    time_seconds = time_to_seconds(df[time_col])
+    valid_time = time_seconds.notna()
+    if valid_time.sum() < 2:
+        st.error("Seçilen zaman sütunu saniyeye dönüştürülemedi veya en az iki geçerli zaman değeri yok. Süre sütununu (ör. P0DT0H0M6.25S, 00:00:06.25 veya saniye) seçin.")
+    else:
+        # Preserve Excel row order: each row's state is assumed to remain active
+        # until the next recorded timestamp. The last row is assigned one median
+        # sample interval because there is no following timestamp.
+        work_df = pd.DataFrame({
+            "Zaman (sn)": time_seconds,
+            "Program Step": df[step_col].astype("string").fillna("(boş)").astype(str),
+            "Excel satırı": np.arange(2, len(df) + 2)
+        })
+        work_df = work_df[work_df["Zaman (sn)"].notna()].copy()
+
+        time_diffs = work_df["Zaman (sn)"].diff()
+        positive_diffs = time_diffs[time_diffs > 0]
+        if positive_diffs.empty:
+            st.error("Zaman sütununda artan iki zaman değeri bulunamadı. Zaman verisini ve satır sırasını kontrol edin.")
+        else:
+            sample_interval = float(positive_diffs.median())
+            # Non-monotonic timestamps cannot be safely assigned elapsed duration.
+            if (time_diffs.dropna() < 0).any():
+                st.warning("Zaman değerleri Excel satır sırasına göre geriye gidiyor. Süre hesabı için zaman sütununun artan sırada olduğundan emin olun.")
+
+            work_df["Sonraki zaman (sn)"] = work_df["Zaman (sn)"].shift(-1)
+            work_df["Satır süresi (sn)"] = work_df["Sonraki zaman (sn)"] - work_df["Zaman (sn)"]
+            # Last sample duration estimate (normally about 0.5 seconds for 2 Hz data).
+            work_df.loc[work_df.index[-1], "Satır süresi (sn)"] = sample_interval
+            work_df["Satır süresi (sn)"] = work_df["Satır süresi (sn)"].clip(lower=0)
+
+            # Create a new visit each time the step changes, even if it returns later.
+            work_df["Ziyaret"] = work_df["Program Step"].ne(work_df["Program Step"].shift()).cumsum()
+            visits = work_df.groupby(["Ziyaret", "Program Step"], sort=False, dropna=False).agg(
+                **{
+                    "Başlangıç (sn)": ("Zaman (sn)", "first"),
+                    "Bitiş (sn)": ("Zaman (sn)", "last"),
+                    "Süre (sn)": ("Satır süresi (sn)", "sum"),
+                    "İlk Excel satırı": ("Excel satırı", "first"),
+                    "Son Excel satırı": ("Excel satırı", "last"),
+                }
+            ).reset_index(drop=True)
+
+            # End time is exclusive: the next timestamp after the last sample in this visit.
+            visit_end_map = work_df.groupby("Ziyaret", sort=False)["Sonraki zaman (sn)"].last()
+            visits["Bitiş (sn)"] = [
+                float(visit_end_map.iloc[i]) if pd.notna(visit_end_map.iloc[i])
+                else float(visits.loc[i, "Bitiş (sn)"] + sample_interval)
+                for i in range(len(visits))
+            ]
+            visits["Başlangıç"] = visits["Başlangıç (sn)"].map(format_duration)
+            visits["Bitiş"] = visits["Bitiş (sn)"].map(format_duration)
+            visits["Süre"] = visits["Süre (sn)"].map(format_duration)
+
+            total_by_step = visits.groupby("Program Step", sort=False)["Süre (sn)"].sum().reset_index()
+            total_by_step = total_by_step.rename(columns={"Süre (sn)": "Toplam süre (sn)"})
+            total_by_step["Toplam süre"] = total_by_step["Toplam süre (sn)"].map(format_duration)
+            total_by_step["Görülme sayısı"] = total_by_step["Program Step"].map(
+                visits["Program Step"].value_counts(sort=False)
+            ).fillna(0).astype(int)
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Farklı Program Step", f"{work_df['Program Step'].nunique():,}")
+            m2.metric("Step geçişi / ziyaret", f"{len(visits):,}")
+            m3.metric("Tahmini örnekleme aralığı", f"{sample_interval:.3f} sn")
+
+            st.markdown("#### Her Step'in toplam süresi")
+            st.dataframe(
+                total_by_step[["Program Step", "Görülme sayısı", "Toplam süre (sn)", "Toplam süre"]],
+                use_container_width=True, hide_index=True
+            )
+
+            st.markdown("#### Step'in görüldüğü zaman aralıkları")
+            st.caption("Aynı Step birden fazla kez görülürse her ziyaret ayrı satırda listelenir. Bitiş zamanı, bir sonraki Step'in başladığı zaman olarak gösterilir.")
+            st.dataframe(
+                visits[["Program Step", "Başlangıç", "Bitiş", "Süre", "Başlangıç (sn)", "Bitiş (sn)",
+                        "Süre (sn)", "İlk Excel satırı", "Son Excel satırı"]],
+                use_container_width=True, hide_index=True, height=420
+            )
+
+            # Timeline chart: one horizontal bar per contiguous step visit.
+            timeline = visits.copy()
+            timeline["Etiket"] = timeline["Program Step"].astype(str) + " (ziyaret " + (timeline.index + 1).astype(str) + ")"
+            fig = go.Figure()
+            for _, row in timeline.iterrows():
+                fig.add_trace(go.Bar(
+                    x=[row["Süre (sn)"]],
+                    y=[row["Etiket"]],
+                    base=[row["Başlangıç (sn)"]],
+                    orientation="h",
+                    name=str(row["Program Step"]),
+                    hovertemplate=(
+                        "Program Step: %{y}<br>Başlangıç: %{base:.3f} sn"
+                        "<br>Süre: %{x:.3f} sn<extra></extra>"
+                    ),
+                    showlegend=False
+                ))
+            fig.update_layout(
+                title="Program Step zaman çizelgesi",
+                xaxis_title="Zaman (saniye)",
+                yaxis_title="Program Step ziyareti",
+                height=max(350, min(850, 32 * len(visits) + 150)),
+                barmode="overlay"
+            )
+            st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True, "displaylogo": False})
+
+            csv_visits = visits.to_csv(index=False).encode("utf-8-sig")
+            csv_totals = total_by_step.to_csv(index=False).encode("utf-8-sig")
+            d1, d2 = st.columns(2)
+            d1.download_button("Zaman aralıklarını CSV indir", csv_visits,
+                               "program_step_zaman_araliklari.csv", "text/csv")
+            d2.download_button("Step toplam sürelerini CSV indir", csv_totals,
+                               "program_step_toplam_sureleri.csv", "text/csv")
+
+            st.info(
+                f"Süre hesabı: Her satırdaki Program Step değeri, bir sonraki zaman kaydına kadar geçerli kabul edilir. "
+                f"Son satır için ölçümlerin medyan zaman aralığı ({sample_interval:.3f} sn) eklenir. "
+                "Bu yaklaşım, yaklaşık 2 satır/saniye veride son örneğin süresini de hesaba katar."
+            )
+
 
 st.divider()
 st.caption("Not: Bu sayfa verideki davranışı betimsel olarak inceler. Korelasyon veya birlikte değişim, tek başına fiziksel neden-sonuç kanıtı değildir.")
