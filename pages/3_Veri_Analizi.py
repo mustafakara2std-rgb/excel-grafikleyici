@@ -116,8 +116,17 @@ if mode == "Değişkenleri karşılaştır":
         else:
             c.metric("Aynı yönde değişim", "—")
 
-        fig = px.scatter(pair, x=x_col, y=y_col, trendline="ols" if len(pair) >= 3 else None,
-                         title=f"{x_col} – {y_col}")
+        # Plotly Express'in trendline="ols" seçeneği statsmodels gerektirir.
+        # Ek bağımlılık oluşturmamak için doğrusal eğilimi NumPy ile hesaplıyoruz.
+        fig = px.scatter(pair, x=x_col, y=y_col, title=f"{x_col} – {y_col}")
+        if len(pair) >= 3 and pair[x_col].nunique() > 1:
+            slope, intercept = np.polyfit(pair[x_col].to_numpy(), pair[y_col].to_numpy(), 1)
+            x_line = np.linspace(pair[x_col].min(), pair[x_col].max(), 100)
+            y_line = slope * x_line + intercept
+            fig.add_trace(go.Scatter(
+                x=x_line, y=y_line, mode="lines", name="Doğrusal eğilim",
+                line=dict(dash="dash")
+            ))
         fig.update_layout(height=570, dragmode="zoom")
         st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True, "displaylogo": False})
 
