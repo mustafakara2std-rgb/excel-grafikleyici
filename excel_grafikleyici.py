@@ -218,14 +218,33 @@ for col, settings in series_settings.items():
 
     n = settings["axis"]
     trace_axis = "y" if n == 1 else f"y{n}"
+    # Pandas / NumPy özel tiplerini Plotly'nin güvenle serileştireceği
+    # standart Python değerlerine dönüştür.
+    x_clean = x_values.loc[valid]
+    y_clean = y.loc[valid]
+
+    if pd.api.types.is_datetime64_any_dtype(x_clean):
+        x_plot = x_clean.dt.to_pydatetime().tolist()
+    elif pd.api.types.is_numeric_dtype(x_clean):
+        x_plot = pd.to_numeric(x_clean, errors="coerce").astype(float).tolist()
+    else:
+        # Excel'den gelen datetime.time, Period veya diğer object türleri
+        # JSON serileştirme hatasına yol açmasın.
+        x_plot = x_clean.map(
+            lambda value: value.isoformat() if hasattr(value, "isoformat")
+            else str(value)
+        ).tolist()
+
+    y_plot = pd.to_numeric(y_clean, errors="coerce").astype(float).tolist()
+
     fig.add_trace(
         go.Scatter(
-            x=x_values[valid],
-            y=y[valid],
+            x=x_plot,
+            y=y_plot,
             mode="lines+markers" if show_markers else "lines",
-            name=col,
+            name=str(col),
             yaxis=trace_axis,
-            line={"width": line_width},
+            line={"width": int(line_width)},
             marker={"size": 5},
             hovertemplate=(
                 f"<b>{col}</b><br>"
