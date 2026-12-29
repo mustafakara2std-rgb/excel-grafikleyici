@@ -78,12 +78,13 @@ chart_title = st.sidebar.text_input("Grafik başlığı", "Zamana bağlı ölç�
 x_title = st.sidebar.text_input("X ekseni başlığı", time_col)
 show_markers = st.sidebar.checkbox("Veri noktalarını göster", value=False)
 line_width = st.sidebar.slider("Çizgi kalınlığı", 1, 6, 2)
-height = st.sidebar.slider("Grafik yüksekliği (px)", 400, 1000, 650, step=50)
+height = st.sidebar.slider("Grafik yüksekliği (px)", 500, 1200, 850, step=50)
+show_rangeslider = st.sidebar.checkbox("Alt zaman aralığı kaydırıcısını göster", value=False)
 
 st.subheader("Sütun ve eksen ayarları")
 st.caption(
-    "Her seri varsayılan olarak ayrı bir Y eksenine atanır. Aynı ölçeği kullanan serileri "
-    "aynı eksen numarasına atayarak eksenleri paylaşabilirsiniz."
+    "Grafik alanını geniş tutmak için seriler başlangıçta aynı Y eksenini paylaşır. "
+    "Farklı ölçekteki serileri sağ Y eksenine veya gerektiğinde 3./4. eksene taşıyabilirsiniz."
 )
 
 # Eksen konfigürasyonlarını topla.
@@ -100,8 +101,8 @@ with st.container(border=True):
                 axis_no = st.number_input(
                     f"Y ekseni numarası – {col}",
                     min_value=1,
-                    max_value=max(1, len(selected_y)),
-                    value=i,
+                    max_value=min(4, max(1, len(selected_y))),
+                    value=1,
                     step=1,
                     key=f"axis_{i}_{col}",
                     help="Aynı numarayı seçen seriler aynı Y eksenini paylaşır.",
@@ -242,13 +243,13 @@ if not axis_numbers:
     st.error("Geçerli Y ekseni ayarı bulunamadı.")
     st.stop()
 
-# İlk eksen grafiğin solunda, ikinci sağında; sonraki eksenler iki tarafa
-# sırayla eklenir. Grafik alanı, çoklu eksen etiketlerine yer açmak için daraltılır.
-max_axis = max(axis_numbers)
+# En fazla dört eksen desteklenir. Birinci/üçüncü eksen solda,
+# ikinci/dördüncü eksen sağda konumlanır. Varsayılan olarak tüm seriler
+# tek eksende başladığı için grafik alanı gereksiz yere daralmaz.
 left_count = sum(1 for n in axis_numbers if n % 2 == 1)
 right_count = sum(1 for n in axis_numbers if n % 2 == 0)
-left_margin = min(260, 75 + max(0, left_count - 1) * 55)
-right_margin = min(260, 75 + max(0, right_count - 1) * 55)
+left_margin = 105 if left_count <= 1 else 155
+right_margin = 105 if right_count <= 1 else 155
 
 for col, settings in series_settings.items():
     y = pd.to_numeric(df[col], errors="coerce")
@@ -295,34 +296,29 @@ for col, settings in series_settings.items():
         )
     )
 
-# X ekseni domain'ini çoklu Y eksenlerine yer açacak şekilde ayarla.
-domain_left = min(0.32, 0.10 + max(0, left_count - 1) * 0.055)
-domain_right = max(0.68, 0.90 - max(0, right_count - 1) * 0.055)
-if domain_right - domain_left < 0.35:
-    domain_left, domain_right = 0.18, 0.82
+# Geniş ve dengeli çizim alanı. Ek eksenler Plotly autoshift ile
+# aynı tarafta birbirinden uzaklaştırılır; eksen sayısı arttıkça alan
+# gereksiz yere daraltılmaz.
+domain_left, domain_right = 0.10, 0.90
 
 layout_axes = {}
 for n in axis_numbers:
     side = "left" if n % 2 == 1 else "right"
-    if side == "left":
-        level = (n - 1) // 2
-        position = max(0.0, domain_left - level * 0.055)
-    else:
-        level = n // 2 - 1
-        position = min(1.0, domain_right + level * 0.055)
-
     axis_key = "yaxis" if n == 1 else f"yaxis{n}"
+
     axis_config = {
-        "title": {"text": axis_labels[n]},
+        "title": {"text": axis_labels[n], "standoff": 8},
         "side": side,
-        "showgrid": (n == axis_numbers[0]),
+        "showgrid": (n == 1),
         "zeroline": False,
         "automargin": True,
         "anchor": "free",
-        "position": position,
+        "position": 0.0 if side == "left" else 1.0,
         "overlaying": "y" if n != 1 else None,
         "type": "log" if axis_scales[n] == "Logaritmik" else "linear",
     }
+    if n != 1:
+        axis_config["autoshift"] = True
     if axis_ranges[n] is not None:
         axis_config["range"] = axis_ranges[n]
     layout_axes[axis_key] = axis_config
@@ -333,10 +329,10 @@ fig.update_layout(
         "title": x_title,
         "domain": [domain_left, domain_right],
         "showgrid": True,
-        "rangeslider": {"visible": x_is_datetime or pd.api.types.is_numeric_dtype(x_values)},
+        "rangeslider": {"visible": show_rangeslider},
     },
     height=height,
-    margin={"l": left_margin, "r": right_margin, "t": 80, "b": 70},
+    margin={"l": left_margin, "r": right_margin, "t": 105, "b": 85},
     hovermode="x unified",
     legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0},
     dragmode="zoom",
@@ -344,6 +340,7 @@ fig.update_layout(
 )
 
 st.subheader("Grafik")
+st.caption("Yakınlaştırmak için grafikte bir alanı sürükleyerek seçin. Kaydırmak için pan aracını, başlangıç görünümüne dönmek için Autoscale düğmesini kullanın. Fare tekerleğiyle zoom da açıktır.")
 st.plotly_chart(
     fig,
     use_container_width=True,
