@@ -168,31 +168,72 @@ for col, settings in series_settings.items():
         if axis_ranges[n] is None and settings["range"] is not None:
             axis_ranges[n] = settings["range"]
 
-# X verisini mümkün olduğunca olduğu gibi kullan; tarih/saat ise datetime'a çevir.
+# X verisini gerçek zaman eksenine dönüştür.
 x_raw = df[time_col]
 x_values = x_raw.copy()
 x_is_datetime = False
+x_is_duration = False
 
 if pd.api.types.is_datetime64_any_dtype(x_raw):
     x_is_datetime = True
+elif pd.api.types.is_timedelta64_dtype(x_raw):
+    x_values = x_raw.dt.total_seconds()
+    x_is_duration = True
+elif pd.api.types.is_numeric_dtype(x_raw):
+    # Sayısal süre sütunları zaten sayısal eksen olarak kullanılır.
+    x_values = pd.to_numeric(x_raw, errors="coerce")
 else:
-    # Excel tarihleri çoğunlukla zaten datetime gelir. Metin biçimindeki tarihleri
-    # yalnızca çoğunluk tarih gibi çözümlenebiliyorsa datetime kabul et.
-    if x_raw.dtype == object:
-        parsed = pd.to_datetime(x_raw, errors="coerce")
-        valid_original = x_raw.notna().sum()
-        if valid_original > 0 and parsed.notna().sum() / valid_original >= 0.8:
-            x_values = parsed
-            x_is_datetime = True
-
-# X ekseni zaman biçiminde metinse, "00:01:02" gibi değerleri saniyeye dönüştürmeyi dene.
-if not x_is_datetime and x_raw.dtype == object:
-    as_text = x_raw.astype(str).str.strip()
-    td = pd.to_timedelta(as_text, errors="coerce")
+    as_text = x_raw.astype("string").str.strip()
     valid_original = x_raw.notna().sum()
-    if valid_original > 0 and td.notna().sum() / valid_original >= 0.8:
-        x_values = td.dt.total_seconds()
-        x_title = f"{x_title} (saniye)"
+
+    # ISO 8601 süre formatı: P0DT0H0M6.25S, PT6.25S, PT1M2S vb.
+    # Bu format tarih değil, geçen süre ifade eder.
+    iso_pattern = re.compile(
+        r"^P(?:(?P<days>\d+(?:\.\d+)?)D)?"
+        r"(?:T(?:(?P<hours>\d+(?:\.\d+)?)H)?"
+        r"(?:(?P<minutes>\d+(?:\.\d+)?)M)?"
+        r"(?:(?P<seconds>\d+(?:\.\d+)?)S)?)?$",
+        re.IGNORECASE,
+    )
+
+    def iso_duration_to_seconds(value):
+        if pd.isna(value):
+            return float("nan")
+        match = iso_pattern.match(str(value).strip())
+        if not match:
+            return float("nan")
+        parts = match.groupdict()
+        return (
+            float(parts["days"] or 0) * 86400
+            + float(parts["hours"] or 0) * 3600
+            + float(parts["minutes"] or 0) * 60
+            + float(parts["seconds"] or 0)
+        )
+
+    iso_seconds = as_text.map(iso_duration_to_seconds)
+    if valid_original > 0 and iso_seconds.notna().sum() / valid_original >= 0.8:
+        x_values = iso_seconds.astype(float)
+        x_is_duration = True
+    else:
+        # ISO süre değilse, önce HH:MM:SS gibi süreleri dene.
+        td = pd.to_timedelta(as_text, errors="coerce")
+        if valid_original > 0 and td.notna().sum() / valid_original >= 0.8:
+            x_values = td.dt.total_seconds()
+            x_is_duration = True
+        else:
+            # Son seçenek: tarih/saat metni.
+            parsed = pd.to_datetime(as_text, errors="coerce")
+            if valid_original > 0 and parsed.notna().sum() / valid_original >= 0.8:
+                x_values = parsed
+                x_is_datetime = True
+            else:
+                # Sayısal metinleri sayıya çevir; başarısız olanları NaN bırak.
+                numeric = pd.to_numeric(as_text, errors="coerce")
+                if valid_original > 0 and numeric.notna().sum() / valid_original >= 0.8:
+                    x_values = numeric
+
+if x_is_duration:
+    x_title = f"{x_title} (saniye)"
 
 # Plotly grafiği oluştur.
 fig = go.Figure()
